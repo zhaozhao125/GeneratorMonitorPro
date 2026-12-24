@@ -115,6 +115,37 @@ namespace GeneratorMonitorPro.Models
             // 检查传入的数据对象
             ArgumentNullException.ThrowIfNull(data);
             Data = data;
+            // 更新通信状态
+            ConnectionStatus = ConnectionStatus.Online;
+
+            // 数据恢复有效
+            IsDataValid = true;
+
+            // 重置失败次数
+            FailureCount = 0;
+
+            // 更新最后成功时间
+            LastSuccessTime = data.CollectTime;
+
+            // 清除重连时间
+            NextRetryTime = null;
+
+            // 清除异常信息
+            LastError = string.Empty;
+        }
+        public void MarkFailure(string errorMessage)
+        {
+            // 连续失败次数加1
+            FailureCount++;
+
+            // 标记当前数据无效
+            IsDataValid = false;
+
+            // 记录错误信息
+            //LastErrorMessage = errorMessage;
+
+            // 更新连接状态
+            ConnectionStatus = ConnectionStatus.Disconnected;
         }
     }
 }

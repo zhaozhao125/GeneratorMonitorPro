@@ -9,6 +9,7 @@ namespace GeneratorMonitorPro.Models
     {
         public double Voltage { get; init; }
         public double Current { get; init; }
+        public double Frequency { get; init; }
         public int RPM { get; init; }
         public GeneratorRunStatus RunStatus { get; init; }
            = GeneratorRunStatus.Unknown;

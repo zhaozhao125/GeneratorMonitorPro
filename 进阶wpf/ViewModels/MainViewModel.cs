@@ -150,7 +150,7 @@ namespace GeneratorMonitorPro.ViewModels
             {
                 Voltage = 380.5,
                 Current = 125.6,
-                //Frequency = 50.0,
+                Frequency = 50.0,
                 RPM = 1500,
                 RunStatus = GeneratorRunStatus.Running
             };
@@ -163,7 +163,7 @@ namespace GeneratorMonitorPro.ViewModels
             {
                 Voltage = 395.6,
                 Current = 130.8,
-                //Frequency = 50.1,
+                Frequency = 50.1,
                 RPM = 1502,
                 RunStatus = GeneratorRunStatus.Running
             };
