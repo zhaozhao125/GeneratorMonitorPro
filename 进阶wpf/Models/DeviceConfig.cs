@@ -21,5 +21,6 @@ namespace GeneratorMonitorPro.Models
                 return $"{Ip}:{Port}:{SlaveId}";
             }
         }
+
     }
 }

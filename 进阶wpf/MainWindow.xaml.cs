@@ -25,12 +25,22 @@ namespace GeneratorMonitorPro
             _viewModel = new MainViewModel();
             DataContext = _viewModel;
             Loaded += MainWindow_Loaded;
+            Closed += MainWindow_Closed;
         }
         private async void MainWindow_Loaded(
                object sender,
                RoutedEventArgs e)
         { 
-           await _viewModel.TestBindingAsync();
+           //await _viewModel.TestBindingAsync();
+            await _viewModel.TestConnectionAsync();
+        }
+
+        private void MainWindow_Closed(
+           object? sender,
+           EventArgs e)
+        {
+            // 释放通信资源
+            _viewModel.Dispose();
         }
     }
 }
