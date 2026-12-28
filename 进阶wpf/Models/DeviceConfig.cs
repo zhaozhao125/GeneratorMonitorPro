@@ -14,6 +14,11 @@ namespace GeneratorMonitorPro.Models
         public ushort StartAddress { get; init; } = 0; // 起始地址
         public ushort RegisterCount { get; init; } = 5; // 读取寄存器的数量
         public bool IsEnabled { get; init; } = true;  // 设备是否启用
+        /// <summary>
+        /// TCP连接超时时间，单位为毫秒。
+        /// 默认3000毫秒，即3秒。
+        /// </summary>
+        public int ConnectTimeoutMs { get; set; } = 3000;
         public string ConnectionKey
         {
             get

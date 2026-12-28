@@ -10,8 +10,13 @@ using System.Net.Sockets;
 using System.Text;
 using System.Buffers.Binary;
 using GeneratorMonitorPro.Communication.Protocol;
+using GeneratorMonitorPro.Communication.Clients;
+using GeneratorMonitorPro.Communication.Exceptions;
+using GeneratorMonitorPro.Services;
+
 
 namespace GeneratorMonitorPro.ViewModels
+
 {
     public class MainViewModel : ViewModelBase, IDisposable
     {
@@ -22,6 +27,10 @@ namespace GeneratorMonitorPro.ViewModels
         } = new ObservableCollection<GeneratorDevice>();
 
         private readonly TcpTransport _tcpTransport = new TcpTransport();
+        // Modbus TCP事务编号生成器
+        private readonly TransactionIdGenerator  _transactionIdGenerator = new TransactionIdGenerator();
+        // Modbus TCP通信客户端
+        private readonly ModbusTcpClient _modbusClient;
 
         private bool _disposed = false;
         private string _message = "系统初始化成功";
@@ -64,8 +73,14 @@ namespace GeneratorMonitorPro.ViewModels
             }
         }
         public MainViewModel() {
+            // 创建Modbus TCP通信客户端
+            _modbusClient = new ModbusTcpClient(
+                _tcpTransport,
+                _transactionIdGenerator
+            );
             InitializeDeviceConfigs();
             InitializeDevices(); // 初始化设备对象
+
         }
         private void InitializeDeviceConfigs() {
             DeviceConfig device1 = new DeviceConfig()
@@ -240,7 +255,9 @@ namespace GeneratorMonitorPro.ViewModels
 
                 // 5. 更新WPF界面提示信息
                 Message = $"正在连接{config.Name}...";
+
                 SystemStatus = $"目标地址：{config.Ip}:{config.Port}";
+
                 await _tcpTransport.connectAsync(
                     config.Ip,
                     config.Port
@@ -255,17 +272,32 @@ namespace GeneratorMonitorPro.ViewModels
                 Message =
                     $"{config.Name} TCP连接成功";
 
-                SystemStatus =
-                    "TCP已连接，等待Modbus通信验证";
+                SystemStatus =   "准备采集发电机运行数据";
 
 
                 // 第08步：执行一次真实Modbus TCP通信
-                await TestModbusCommunicationAsync(config);
+                //await TestModbusCommunicationAsync(config);
+                GeneratorData data = await TestModbusCommunicationAsync(config);
+
+                // 7. 防止异步通信期间窗口关闭
+                if (_disposed)
+                {
+                    return;
+                }
+                device.UpdateData(data);
+                Message =  $"{config.Name} 数据采集成功";
+                // 10. 更新底部状态栏
+                SystemStatus =
+                    $"电压：{data.Voltage:F1} V，" +
+                    $"电流：{data.Current:F1} A，" +
+                    $"频率：{data.Frequency:F1} Hz，" +
+                    $"转速：{data.RPM} RPM";
 
                 // 9. 输出调试信息
                 Debug.WriteLine(
-                    $"{config.Name} TCP连接测试成功"
-                );
+                     $"[MainViewModel] " +
+                     $"{config.Name} 页面数据更新完成"
+                 );
             }
             catch (SocketException ex)
             {
@@ -286,6 +318,69 @@ namespace GeneratorMonitorPro.ViewModels
                     $"Socket异常：{ex.SocketErrorCode}";
 
             }
+            catch (ModbusDeviceException ex)
+            {
+                // 窗口已经关闭时不再更新UI
+                if (_disposed)
+                {
+                    return;
+                }
+
+                Debug.WriteLine(
+                    "========== Modbus设备异常 =========="
+                );
+
+                Debug.WriteLine(
+                    $"设备地址：{ex.SlaveId}"
+                );
+
+                Debug.WriteLine(
+                    $"事务编号：{ex.TransactionId}"
+                );
+
+                Debug.WriteLine(
+                    $"功能码：0x{ex.FunctionCode:X2}"
+                );
+
+                Debug.WriteLine(
+                    $"异常码：0x{ex.ExceptionCode:X2}"
+                );
+
+                Debug.WriteLine(ex.Message);
+
+                // 记录本次读取失败
+                device.MarkFailure(ex.Message);
+
+                // 更新页面提示
+                Message =
+                    $"{config.Name} 返回Modbus设备异常";
+
+                SystemStatus = ex.Message;
+            }
+
+            // 捕获报文结构错误
+            catch (InvalidDataException ex)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                // 当前报文不可信，清理连接
+                _tcpTransport.Disconnect();
+
+                // 记录本次通信失败
+                device.MarkFailure(ex.Message);
+
+                Message =
+                    $"{config.Name} 响应报文校验失败";
+
+                SystemStatus = ex.Message;
+
+                Debug.WriteLine(
+                    $"[报文校验异常] {ex.Message}"
+                );
+            }
             catch (Exception ex ) {
                 if (_disposed)
                 {
@@ -298,183 +393,169 @@ namespace GeneratorMonitorPro.ViewModels
 
                 SystemStatus = ex.Message;
 
-                // 输出完整异常信息
-                Debug.WriteLine(ex.ToString());
+       
             }
         }
-        
-        private async Task TestModbusCommunicationAsync(DeviceConfig config) {
-            // 1. 创建Modbus TCP请求报文
-            byte[] request =
-            ModbusRequestBuilder.BuildReadHoldingRegisters(
-                transactionId: 1,
-                slaveId: checked((byte)config.SlaveId),
-                startAddress: config.StartAddress,
-                registerCount: config.RegisterCount
-            );
-            // 第10步：分析Modbus请求报文结构
-            AnalyzeModbusFrame(
-                request,
-                true
-            );
-            // 2. 输出即将发送的请求报文
+
+
+        private async Task<GeneratorData> TestModbusCommunicationAsync(
+            DeviceConfig config)
+        {
+            // 1. 获取设备通信参数
+            byte slaveId =
+                checked((byte)config.SlaveId);
+
+            ushort startAddress =
+                config.StartAddress;
+
+            ushort registerCount =
+                config.RegisterCount;
+
             Debug.WriteLine(
-                "========== Modbus TCP 通信开始 =========="
+                "========== Modbus TCP通信开始 =========="
             );
 
             Debug.WriteLine(
                 $"设备名称：{config.Name}"
             );
 
-            Debug.WriteLine(
-                $"请求报文：{BitConverter.ToString(request).Replace("-", " ")}"
-            );
+            // 2. 更新WPF页面提示
+            Message =
+                $"正在读取{config.Name}的数据";
 
-            Debug.WriteLine(
-                $"请求长度：{request.Length} 字节"
-            );
+            SystemStatus =
+                "正在执行Modbus TCP通信";
 
-            // 3. 更新WPF页面提示
-            Message = $"正在向{config.Name}发送读取指令";
-
-            SystemStatus = "正在执行Modbus TCP通信";
-            // 4. 设置本次测试的收发总超时时间为5秒
-            using CancellationTokenSource cts = new(
-                TimeSpan.FromSeconds(5)
-            );
-            try {
-                // 5. 异步发送请求报文
-                await _tcpTransport.SendAsync(
-                    request,
-                    cts.Token
-                );
-                Debug.WriteLine("请求报文发送完成");
-
-                // 6. 先读取响应报文的前6个字节
-                byte[] header =
-                    await _tcpTransport.ReceiveExactlyAsync(
-                        6,
-                        cts.Token
-                    );
-
-                Debug.WriteLine(
-                    $"前6个字节：{BitConverter.ToString(header).Replace("-", " ")}"
-                );
-                int length =
-                   (header[4] << 8) | header[5];
-
-                        Debug.WriteLine(
-                            $"Length字段：{length}"
-                        );
-                // 8. 基本长度检查
-                // 防止根据异常长度分配不合理的缓冲区
-                if (length < 3 || length > 254)
-                {
-                    throw new InvalidDataException(
-                        $"Modbus响应长度异常：{length}"
-                    );
-                }
-                // 9. 按Length读取剩余数据
-                byte[] body =
-                    await _tcpTransport.ReceiveExactlyAsync(
-                        length,
-                        cts.Token
-                    );
-                Debug.WriteLine(
-                    $"剩余数据：{BitConverter.ToString(body).Replace("-", " ")}"
-                );
-                // 10. 创建完整响应报文数组
-                byte[] response = new byte[6 + length];
-                // 11. 将前6个字节复制到完整报文
-                Array.Copy(
-                    header,
-                    0,
-                    response,
-                    0,
-                    6
-                );
-                // 12. 将剩余数据复制到完整报文
-                Array.Copy(
-                    body,
-                    0,
-                    response,
-                    6,
-                    length
-                );
-                // 第10步新增：分析响应报文
-                AnalyzeModbusFrame(
-                    response,
-                    false
-                );
-                // 13. 输出完整响应报文
-                Debug.WriteLine(
-                    $"完整响应：{BitConverter.ToString(response).Replace("-", " ")}"
+            // 3. 设置统一的5秒收发超时
+            using CancellationTokenSource cts =
+                new CancellationTokenSource(
+                    TimeSpan.FromSeconds(5)
                 );
 
-                Debug.WriteLine(
-                    $"响应长度：{response.Length} 字节"
-                );
-                // 14. 识别功能码03对应的设备异常响应
-                if (response[7] == 0x83)
-                {
-                    throw new InvalidDataException(
-                        $"设备返回Modbus异常，异常码：0x{response[8]:X2}"
-                    );
-                }
-                // 15. 核对本次读取5个寄存器的基本响应格式
-                //if (response.Length != 19 ||
-                //    response[7] != 0x03 ||
-                //    response[8] != 0x0A)
-                //{
-                //    throw new InvalidDataException(
-                //        "收到的报文不符合本次读取请求的响应格式"
-                //    );
-                //}
-                // 每个寄存器占用2个字节
-                int expectedByteCount =
-                    config.RegisterCount * 2;
-
-                // MBAP(7) + 功能码(1)
-                // + 数据字节数(1) + 寄存器数据
-                int expectedResponseLength =
-                    9 + expectedByteCount;
-
-                // 检查实际响应与请求是否匹配
-                if (response.Length != expectedResponseLength ||
-                    response[7] != 0x03 ||
-                    response[8] != expectedByteCount)
-                {
-                    throw new InvalidDataException(
-                        "收到的报文不符合本次读取请求的响应格式"
-                    );
-                }
-                // 16. 如果窗口已经关闭，不再更新界面
-                if (_disposed)
-                {
-                    return;
-                }
-                // 17. 更新WPF页面提示
-                Message =
-                    $"{config.Name} Modbus TCP报文收发成功";
-
-                SystemStatus =
-                    $"发送 {request.Length} 字节，" +
-                    $"接收 {response.Length} 字节，等待数据解析";
-
-                Debug.WriteLine(
-                    "========== Modbus TCP 通信完成 =========="
-                );
-            }
-
-            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            try
             {
-                // 将本次测试超时转换为更容易理解的异常
+                // 4. 发送功能码03请求
+                (ushort transactionId, byte[] request) =
+                    await _modbusClient
+                        .SendReadHoldingRegistersAsync(
+                            slaveId: slaveId,
+                            startAddress: startAddress,
+                            registerCount: registerCount,
+                            cancellationToken: cts.Token
+                        );
+
+         
+
+                // 6. 第14步新增
+                // 动态读取一条完整的Modbus TCP响应
+                byte[] response =
+                    await _modbusClient.ReceiveResponseAsync(
+                        cts.Token
+                    );
+                Debug.WriteLine( "========== 开始校验响应报文 ==========" );
+
+                ModbusResponseValidator.ValidateReadHoldingRegisters(
+                      request,
+                      response
+                  );
+                // 8. 能够执行到这里，表示校验全部通过
+                Debug.WriteLine(
+                    $"[Validator] 事务编号：{transactionId}，校验通过"
+                );
+
+                Debug.WriteLine(
+                    "[Validator] ProtocolId校验通过"
+                );
+
+                Debug.WriteLine(
+                    "[Validator] Length校验通过"
+                );
+
+                Debug.WriteLine(
+                    "[Validator] UnitId校验通过"
+                );
+
+                Debug.WriteLine(
+                    "[Validator] FunctionCode校验通过"
+                );
+
+                Debug.WriteLine(
+                    "[Validator] ByteCount校验通过"
+                );
+
+                Debug.WriteLine(
+                    "[Validator] 完整响应报文校验通过"
+                );
+                // 5. 分析请求报文
+                AnalyzeModbusFrame(
+                    request,
+                    true
+                );
+                // 9. 将完整响应报文转换为ushort数组
+                ushort[] registers =
+                    ModbusResponseParser
+                        .ParseHoldingRegisters(
+                            response
+                        );
+                Debug.WriteLine(  "========== 寄存器解析结果 =========="  );
+                // 10. 输出每个寄存器的原始值
+                for (int i = 0; i < registers.Length; i++)
+                {
+                    Debug.WriteLine(
+                        $"寄存器地址：{startAddress + i}，" +
+                        $"原始值：{registers[i]}"
+                    );
+                }
+                // 11. 将寄存器原始值转换为发电机业务数据
+                GeneratorData data =
+                    GeneratorDataParser.Parse(
+                        registers
+                    );
+
+                Debug.WriteLine(
+              "========== 发电机运行数据 =========="
+          );
+
+                // 12. 输出解析后的业务数据
+                Debug.WriteLine(
+                    $"电压：{data.Voltage:F1} V"
+                );
+
+                Debug.WriteLine(
+                    $"电流：{data.Current:F1} A"
+                );
+
+                Debug.WriteLine(
+                    $"频率：{data.Frequency:F1} Hz"
+                );
+
+                Debug.WriteLine(
+                    $"转速：{data.RPM} RPM"
+                );
+
+                Debug.WriteLine(
+                    $"运行状态：{data.RunStatus}"
+                );
+
+                Debug.WriteLine(
+                    $"采集时间：{data.CollectTime:yyyy-MM-dd HH:mm:ss}"
+                );
+
+                Debug.WriteLine(
+                    "========== 数据解析完成 =========="
+                );
+
+                return data;
+            }
+            catch (OperationCanceledException)
+                when (cts.IsCancellationRequested)
+            {
                 throw new TimeoutException(
-                    "Modbus TCP收发超时，5秒内未完成通信"
+                    "Modbus TCP通信超时，5秒内未完成收发"
                 );
             }
         }
-        
+
         // 第10步：分析Modbus TCP报文结构
         private void AnalyzeModbusFrame(byte[] frame, bool isRequest) {
             // 1. 检查报文是否为null
