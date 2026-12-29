@@ -9,7 +9,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Navigation;
 using System.Windows.Shapes;
-using GeneratorMonitorPro.ViewModels;
+using System.Diagnostics;
 
 namespace GeneratorMonitorPro
 {
@@ -28,11 +28,36 @@ namespace GeneratorMonitorPro
             Closed += MainWindow_Closed;
         }
         private async void MainWindow_Loaded(
-               object sender,
-               RoutedEventArgs e)
-        { 
-           //await _viewModel.TestBindingAsync();
-            await _viewModel.TestConnectionAsync();
+            object sender,
+            RoutedEventArgs e)
+        {
+            try
+            {
+                // 执行设备通信测试
+                await _viewModel.TestConnectionAsync();
+            }
+            catch (Exception ex)
+            {
+                // 打印完整异常信息
+                Debug.WriteLine(
+                    $"[MainWindow] 未处理异常：{ex}"
+                );
+
+                // 窗口关闭后不再弹出提示
+                if (!IsLoaded)
+                {
+                    return;
+                }
+
+                // 弹出错误提示
+                MessageBox.Show(
+                    this,
+                    ex.Message,
+                    "程序运行异常",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error
+                );
+            }
         }
 
         private void MainWindow_Closed(

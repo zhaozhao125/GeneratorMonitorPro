@@ -13,7 +13,7 @@ namespace GeneratorMonitorPro.Communication.Transport
         private bool _disposed;
         private NetworkStream? _stream;
 
-        public async Task connectAsync(string ip, int port, int timeoutMs = 3000) {
+        public async Task connectAsync(string ip, int port, int timeoutMs = 3000, CancellationToken cancellationToken = default) {
             // 1. 检查当前对象是否已经释放
             ObjectDisposedException.ThrowIf(
                 _disposed,
@@ -21,23 +21,46 @@ namespace GeneratorMonitorPro.Communication.Transport
             );
             // 2. 检查IP参数
             ArgumentException.ThrowIfNullOrWhiteSpace(ip);
+            // 3. 检查超时时间是否合法
+            if (timeoutMs <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(timeoutMs),
+                    "连接超时时间必须大于0"
+                );
+            }
+
+            // 已取消时不再建立新的TCP连接
+            cancellationToken.ThrowIfCancellationRequested();
+
             Disconnect();
         
             TcpClient client = new TcpClient();
+
             _client = client;
+
             // 6. 创建连接超时取消令牌源
             using CancellationTokenSource timeoutCts =
               new CancellationTokenSource(
                   TimeSpan.FromMilliseconds(timeoutMs)
               );
 
+            // 8. 创建联合取消令牌源
+            using CancellationTokenSource linkedCts =
+                CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken,
+                    timeoutCts.Token
+                );
+
             try
             {
                 Debug.WriteLine(
                      $"正在连接设备：{ip}:{port}"
                  );
-                await client.ConnectAsync(ip, port, timeoutCts.Token);
+                await client.ConnectAsync(ip, port, linkedCts.Token);
 
+                // 10. 防止连接刚刚完成时外部已经请求取消
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // 7. 防止等待期间窗口已经关闭
                 ObjectDisposedException.ThrowIf(
@@ -59,6 +82,27 @@ namespace GeneratorMonitorPro.Communication.Transport
                 Debug.WriteLine("网络流获取成功");
                 // 打印网络流相关信息；
                 PrintStreamInfo();
+            }
+            // 15. 捕获外部主动取消
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                Debug.WriteLine(
+                    $"[TcpTransport] 外部主动取消TCP连接：{ip}:{port}"
+                );
+
+                // 清理本次连接资源
+                if (ReferenceEquals(_client, client))
+                {
+                    Disconnect();
+                }
+                else
+                {
+                    client.Dispose();
+                }
+
+                // 保留取消异常并向上层传递
+                throw;
             }
             catch (OperationCanceledException ex)
                  when (timeoutCts.IsCancellationRequested)
@@ -288,9 +332,22 @@ namespace GeneratorMonitorPro.Communication.Transport
         }
 
         // 接收数据
-        public async Task<byte[]> ReceiveExactlyAsync( int length, CancellationToken cancellationToken = default )
+
+        /// <summary>
+        /// 异步接收指定长度的TCP数据
+        /// 支持接收超时和外部主动取消
+        /// </summary>
+        /// <param name="length">需要接收的字节数量</param>
+        /// <param name="cancellationToken">外部取消令牌</param>
+        /// <param name="timeoutMs">接收超时时间，默认3000毫秒</param>
+        /// <returns>指定长度的字节数组</returns>
+        public async Task<byte[]> ReceiveExactlyAsync(
+            int length,
+            CancellationToken cancellationToken = default,
+            int timeoutMs = 3000
+        )
         {
-            // 1. 检查当前对象是否已经释放
+            // 1. 检查当前通信对象是否已经释放
             ObjectDisposedException.ThrowIf(
                 _disposed,
                 this
@@ -305,26 +362,134 @@ namespace GeneratorMonitorPro.Communication.Transport
                 );
             }
 
-            // 3. 获取当前网络流
-            NetworkStream stream = _stream
-                ?? throw new InvalidOperationException(
-                    "TCP尚未连接，无法接收数据"
+            // 【第19步新增】
+            // 3. 检查接收超时时间是否合法
+            if (timeoutMs <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(timeoutMs),
+                    "接收超时时间必须大于0"
                 );
+            }
 
-            // 4. 检查是否已经请求取消
+            // 4. 获取当前已经建立连接的网络流
+            NetworkStream stream = GetRequiredStream();
+
+            // 5. 检查外部是否已经请求取消
             cancellationToken.ThrowIfCancellationRequested();
-            // 5. 创建指定长度的接收缓冲区
+
+            // 6. 创建指定长度的接收缓冲区
             byte[] buffer = new byte[length];
 
-            // 6. 异步读取指定数量的字节
-            // 数据不足时，会继续异步等待
-            await stream.ReadExactlyAsync(
-                buffer.AsMemory(),
-                cancellationToken
-            );
-            return buffer;
-        }
+            // 【第19步新增】
+            // 7. 创建接收超时取消令牌源
+            using CancellationTokenSource timeoutCts =
+                new CancellationTokenSource(
+                    TimeSpan.FromMilliseconds(timeoutMs)
+                );
 
+            // 【第19步新增】
+            // 8. 创建联合取消令牌源
+            // 外部取消或内部超时都会触发取消
+            using CancellationTokenSource linkedCts =
+                CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken,
+                    timeoutCts.Token
+                );
+
+            try
+            {
+                Debug.WriteLine(
+                    $"[TcpTransport] 准备接收数据，" +
+                    $"期望长度：{length}字节，" +
+                    $"接收超时：{timeoutMs}ms"
+                );
+
+                // 【第19步修改】
+                // 9. 异步读取指定数量的字节
+                // 如果数据不足，则继续异步等待
+                // 如果发生超时或外部取消，则结束等待
+                await stream.ReadExactlyAsync(
+                    buffer.AsMemory(),
+                    linkedCts.Token
+                );
+
+                Debug.WriteLine(
+                    $"[TcpTransport] 数据接收成功，" +
+                    $"共{buffer.Length}字节"
+                );
+
+                // 10. 返回完整数据
+                return buffer;
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                // 11. 外部主动取消接收
+                Debug.WriteLine(
+                    "[TcpTransport] 外部主动取消接收"
+                );
+
+                // 避免继续使用可能存在残余数据的连接
+                if (ReferenceEquals(_stream, stream))
+                {
+                    Disconnect();
+                }
+
+                // 保留原始取消异常
+                throw;
+            }
+            catch (OperationCanceledException ex)
+                when (timeoutCts.IsCancellationRequested)
+            {
+                // 12. 接收超时
+                Debug.WriteLine(
+                    $"[TcpTransport] TCP接收超时，" +
+                    $"期望长度：{length}字节，" +
+                    $"超时时间：{timeoutMs}ms"
+                );
+
+                // 断开当前发生超时的连接
+                if (ReferenceEquals(_stream, stream))
+                {
+                    Disconnect();
+                }
+
+                // 将取消异常转换为接收超时异常
+                throw new TimeoutException(
+                    $"TCP接收超时，" +
+                    $"期望长度：{length}字节，" +
+                    $"超时时间：{timeoutMs}ms",
+                    ex
+                );
+            }
+            catch (System.IO.EndOfStreamException)
+            {
+                // 13. 远程设备关闭连接
+                // 尚未读取到指定长度的数据
+                Debug.WriteLine(
+                    "[TcpTransport] 远程设备已关闭连接"
+                );
+
+                if (ReferenceEquals(_stream, stream))
+                {
+                    Disconnect();
+                }
+
+                throw;
+            }
+            catch
+            {
+                // 14. 其他通信异常
+                if (ReferenceEquals(_stream, stream))
+                {
+                    Disconnect();
+                }
+
+                // 保留原始异常
+                throw;
+            }
+        }
         //断开连接
         public void Disconnect() 
         {

@@ -37,7 +37,11 @@ namespace GeneratorMonitorPro.Communication.Clients
             _transactionIdGenerator =
                 transactionIdGenerator;
         }
-        public async Task<( ushort TransactionId, byte[] Request )> SendReadHoldingRegistersAsync(  byte slaveId, ushort startAddress,  ushort registerCount,  CancellationToken cancellationToken = default  )
+        public async Task<( ushort TransactionId, byte[] Request )> SendReadHoldingRegistersAsync(  
+            byte slaveId, 
+            ushort startAddress,  
+            ushort registerCount,  
+            CancellationToken cancellationToken = default  )
         {
             // 1. 检查是否已经请求取消
             cancellationToken.ThrowIfCancellationRequested();

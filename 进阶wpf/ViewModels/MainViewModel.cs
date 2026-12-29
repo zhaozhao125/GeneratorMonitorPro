@@ -13,6 +13,9 @@ using GeneratorMonitorPro.Communication.Protocol;
 using GeneratorMonitorPro.Communication.Clients;
 using GeneratorMonitorPro.Communication.Exceptions;
 using GeneratorMonitorPro.Services;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Linq;
 
 
 namespace GeneratorMonitorPro.ViewModels
@@ -33,6 +36,10 @@ namespace GeneratorMonitorPro.ViewModels
         private readonly ModbusTcpClient _modbusClient;
 
         private bool _disposed = false;
+
+        // 第20步新增
+        // 当前单次采集任务的取消令牌源
+        private CancellationTokenSource? _collectionCts;
         private string _message = "系统初始化成功";
 
         public string Message
@@ -236,171 +243,274 @@ namespace GeneratorMonitorPro.ViewModels
 
         }
 
-        public async Task TestConnectionAsync() {
 
-            GeneratorDevice? device = DeviceList.FirstOrDefault(
-                   item => item.Config.Id == 1
+
+        /// <summary>
+        /// 测试1号发电机TCP连接及Modbus数据采集
+        /// </summary>
+        public async Task TestConnectionAsync()
+        {
+            // 1. 检查ViewModel是否已经释放
+            ObjectDisposedException.ThrowIf(
+                _disposed,
+                this
+            );
+
+            // 2. 防止重复启动采集
+            if (_collectionCts != null)
+            {
+                Message = "当前正在采集，请勿重复操作";
+                return;
+            }
+
+            // 3. 查找1号发电机
+            GeneratorDevice? device =
+                DeviceList.FirstOrDefault(
+                    item => item.Config.Id == 1
                 );
 
-            if (device ==null) {
+            if (device == null)
+            {
                 Message = "未找到1号发电机";
                 return;
             }
 
+            // 4. 获取设备配置
             DeviceConfig config = device.Config;
+
+            // 保存采集之前的连接状态
+            ConnectionStatus previousStatus =
+                device.ConnectionStatus;
+
+            // 【第20步新增】
+            // 5. 创建本次采集任务的取消令牌源
+            using CancellationTokenSource cts = new CancellationTokenSource();
+
+            // 保存到成员变量
+            // 方便其他方法发出取消请求
+            _collectionCts = cts;
+
+            // 获取取消令牌
+            CancellationToken token = cts.Token;
+
+            // 创建计时器，记录程序执行耗时
+            Stopwatch stopwatch = Stopwatch.StartNew();
+
+            Debug.WriteLine(
+                "========== 第20步取消功能测试开始 =========="
+            );
+
+            Debug.WriteLine(
+                $"[01] 创建外部取消令牌，当前状态：{token.IsCancellationRequested}"
+            );
 
             try
             {
-                device.ConnectionStatus = ConnectionStatus.Connecting;
+                // 6. 设置设备连接状态
+                device.ConnectionStatus =
+                    ConnectionStatus.Connecting;
 
-                // 5. 更新WPF界面提示信息
-                Message = $"正在连接{config.Name}...";
+                Message =
+                    $"正在连接{config.Name}...";
 
-                SystemStatus = $"目标地址：{config.Ip}:{config.Port}";
+                SystemStatus =
+                    $"目标地址：{config.Ip}:{config.Port}";
 
+                // 【第20步修改】
+                // 7. 建立TCP连接，并传入外部取消令牌
                 await _tcpTransport.connectAsync(
                     config.Ip,
-                    config.Port
+                    config.Port,
+                    cancellationToken: token
                 );
+
+                // 8. 检查是否已经取消
+                token.ThrowIfCancellationRequested();
+
+                // 9. 防止窗口已经关闭
                 if (_disposed)
                 {
                     return;
                 }
-        
 
-                // 8. TCP连接成功，更新界面提示
+                // 10. TCP连接成功
                 Message =
                     $"{config.Name} TCP连接成功";
 
-                SystemStatus =   "准备采集发电机运行数据";
+                SystemStatus =
+                    "准备采集发电机运行数据";
 
+                // 【第20步修改】
+                // 11. 执行Modbus通信，并继续向下传递取消令牌
+                GeneratorData data =
+                    await TestModbusCommunicationAsync(
+                        config,
+                        token
+                    );
 
-                // 第08步：执行一次真实Modbus TCP通信
-                //await TestModbusCommunicationAsync(config);
-                GeneratorData data = await TestModbusCommunicationAsync(config);
+                // 12. 检查是否已经取消
+                token.ThrowIfCancellationRequested();
 
-                // 7. 防止异步通信期间窗口关闭
+                // 13. 防止异步通信期间窗口关闭
                 if (_disposed)
                 {
                     return;
                 }
+
+                // 14. 更新发电机数据
                 device.UpdateData(data);
-                Message =  $"{config.Name} 数据采集成功";
-                // 10. 更新底部状态栏
+
+                Message =
+                    $"{config.Name} 数据采集成功";
+
+                // 15. 更新底部状态栏
                 SystemStatus =
                     $"电压：{data.Voltage:F1} V，" +
                     $"电流：{data.Current:F1} A，" +
                     $"频率：{data.Frequency:F1} Hz，" +
                     $"转速：{data.RPM} RPM";
 
-                // 9. 输出调试信息
                 Debug.WriteLine(
-                     $"[MainViewModel] " +
-                     $"{config.Name} 页面数据更新完成"
-                 );
+                    $"[MainViewModel] " +
+                    $"{config.Name} 页面数据更新完成"
+                );
             }
+            // 【第20步新增】
+            // 16. 外部主动取消
+            catch (OperationCanceledException)
+                when (token.IsCancellationRequested)
+            {
+                Debug.WriteLine(
+            "[14] TestConnectionAsync捕获主动取消异常"
+        );
+
+                Debug.WriteLine(
+                    $"[15] 当前外部令牌状态：{token.IsCancellationRequested}"
+                );
+
+                if (_disposed)
+                {
+                    return;
+                }
+
+                // 清理本次通信连接
+                _tcpTransport.Disconnect();
+
+                // 暂时恢复采集前的状态
+                // 第22步统一完善设备通信状态
+                device.ConnectionStatus = previousStatus;
+
+                Message =
+                    $"{config.Name} 采集已取消";
+
+                SystemStatus = "系统状态：已取消";
+
+                // 主动取消不调用MarkFailure
+            }
+            // 【第20步新增】
+            // 17. 通信超时
+            catch (TimeoutException ex)
+            {
+
+                HandleCommunicationFailure(
+                 device,
+                 ex,
+                 $"{config.Name} 通信超时"
+             );
+            }
+            // 18. Socket网络异常
             catch (SocketException ex)
             {
-                if (_disposed)
-                {
-                    return;
-                }
-                // 释放本次异常连接
-                _tcpTransport.Disconnect();
+                Debug.WriteLine(
+                    $"[Socket错误码] {ex.SocketErrorCode}"
+                );
 
-                device.MarkFailure(ex.Message);
-
-                // 12. 更新界面提示
-                Message =
-                    $"{config.Name} TCP连接失败";
-
-                SystemStatus =
-                    $"Socket异常：{ex.SocketErrorCode}";
-
+                HandleCommunicationFailure(
+                    device,
+                    ex,
+                    $"{config.Name} TCP连接失败"
+                );
             }
+
+            // 19. Modbus设备异常
             catch (ModbusDeviceException ex)
             {
-                // 窗口已经关闭时不再更新UI
-                if (_disposed)
-                {
-                    return;
-                }
+                Debug.WriteLine($"设备地址：{ex.SlaveId}");
+                Debug.WriteLine($"事务编号：{ex.TransactionId}");
+                Debug.WriteLine($"功能码：0x{ex.FunctionCode:X2}");
+                Debug.WriteLine($"异常码：0x{ex.ExceptionCode:X2}");
 
-                Debug.WriteLine(
-                    "========== Modbus设备异常 =========="
+                HandleCommunicationFailure(
+                    device,
+                    ex,
+                    $"{config.Name} 返回Modbus设备异常",
+                    disconnect: false
                 );
-
-                Debug.WriteLine(
-                    $"设备地址：{ex.SlaveId}"
-                );
-
-                Debug.WriteLine(
-                    $"事务编号：{ex.TransactionId}"
-                );
-
-                Debug.WriteLine(
-                    $"功能码：0x{ex.FunctionCode:X2}"
-                );
-
-                Debug.WriteLine(
-                    $"异常码：0x{ex.ExceptionCode:X2}"
-                );
-
-                Debug.WriteLine(ex.Message);
-
-                // 记录本次读取失败
-                device.MarkFailure(ex.Message);
-
-                // 更新页面提示
-                Message =
-                    $"{config.Name} 返回Modbus设备异常";
-
-                SystemStatus = ex.Message;
             }
 
-            // 捕获报文结构错误
+            // 20. Modbus报文校验异常
             catch (InvalidDataException ex)
+            {
+                HandleCommunicationFailure(
+                    device,
+                    ex,
+                    $"{config.Name} 响应报文校验失败"
+                );
+            }
+
+            // 21. TCP数据流读写异常
+            catch (IOException ex)
+            {
+                if (ex.InnerException is SocketException socketEx)
+                {
+                    Debug.WriteLine(
+                        $"[Socket错误码] {socketEx.SocketErrorCode}"
+                    );
+                }
+
+                HandleCommunicationFailure(
+                    device,
+                    ex,
+                    $"{config.Name} TCP读写异常"
+                );
+            }
+
+            // 22. 未知程序异常
+            catch (Exception ex)
             {
                 if (_disposed)
                 {
                     return;
                 }
 
-                // 当前报文不可信，清理连接
-                _tcpTransport.Disconnect();
+                Debug.WriteLine($"[未知异常] {ex}");
 
-                // 记录本次通信失败
-                device.MarkFailure(ex.Message);
-
-                Message =
-                    $"{config.Name} 响应报文校验失败";
-
-                SystemStatus = ex.Message;
-
-                Debug.WriteLine(
-                    $"[报文校验异常] {ex.Message}"
-                );
+                // 保留原始异常，避免将程序BUG误判为设备故障
+                throw;
             }
-            catch (Exception ex ) {
-                if (_disposed)
+            finally
+            {
+                // 【第20步新增】
+                // 清空当前采集任务的取消令牌源引用
+                if (ReferenceEquals(_collectionCts, cts))
                 {
-                    return;
+                    _collectionCts = null;
                 }
-                // 更新设备失败状态
-                device.MarkFailure(ex.Message);
 
-                Message = "连接过程中发生异常";
-
-                SystemStatus = ex.Message;
-
-       
+                // cts由using自动释放
+                Debug.WriteLine(
+                    "[MainViewModel] 本次采集任务结束"
+                );
             }
         }
 
-
         private async Task<GeneratorData> TestModbusCommunicationAsync(
-            DeviceConfig config)
+            DeviceConfig config,
+            CancellationToken cancellationToken)
         {
+
+            // 1. 检查外部是否已经请求取消
+            cancellationToken.ThrowIfCancellationRequested();
             // 1. 获取设备通信参数
             byte slaveId =
                 checked((byte)config.SlaveId);
@@ -427,13 +537,49 @@ namespace GeneratorMonitorPro.ViewModels
                 "正在执行Modbus TCP通信";
 
             // 3. 设置统一的5秒收发超时
-            using CancellationTokenSource cts =
+            using CancellationTokenSource timeoutCts =
                 new CancellationTokenSource(
                     TimeSpan.FromSeconds(5)
                 );
+            // 5. 将外部取消和整体收发超时关联
+            using CancellationTokenSource linkedCts =
+                CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken,
+                    timeoutCts.Token
+                );
 
+            // 获取联合取消令牌
+            CancellationToken linkedToken =
+                linkedCts.Token;
             try
             {
+                Debug.WriteLine(
+                     "[03] 已进入TestModbusCommunicationAsync方法"
+                 );
+
+                Debug.WriteLine(
+                    $"[04] 外部取消状态：{cancellationToken.IsCancellationRequested}"
+                );
+
+                Debug.WriteLine(
+                    $"[05] 内部超时状态：{timeoutCts.IsCancellationRequested}"
+                );
+
+                Debug.WriteLine(
+                    $"[06] 联合取消状态：{linkedToken.IsCancellationRequested}"
+                );
+
+                Debug.WriteLine(
+                    "[07] 开始模拟Modbus通信等待10秒"
+                );
+
+   
+
+                Debug.WriteLine(
+                    "[08] 模拟等待10秒正常结束"
+                );
+
+
                 // 4. 发送功能码03请求
                 (ushort transactionId, byte[] request) =
                     await _modbusClient
@@ -441,16 +587,17 @@ namespace GeneratorMonitorPro.ViewModels
                             slaveId: slaveId,
                             startAddress: startAddress,
                             registerCount: registerCount,
-                            cancellationToken: cts.Token
+                            cancellationToken: linkedToken
                         );
 
-         
+
+                linkedToken.ThrowIfCancellationRequested();
 
                 // 6. 第14步新增
                 // 动态读取一条完整的Modbus TCP响应
                 byte[] response =
                     await _modbusClient.ReceiveResponseAsync(
-                        cts.Token
+                        linkedToken
                     );
                 Debug.WriteLine( "========== 开始校验响应报文 ==========" );
 
@@ -547,9 +694,45 @@ namespace GeneratorMonitorPro.ViewModels
 
                 return data;
             }
+            // 16. 外部主动取消
             catch (OperationCanceledException)
-                when (cts.IsCancellationRequested)
+                when (cancellationToken.IsCancellationRequested)
             {
+                Debug.WriteLine(
+          "========== 外部主动取消 =========="
+      );
+
+                Debug.WriteLine(
+                    "[09] 进入Modbus外部主动取消catch"
+                );
+
+                Debug.WriteLine(
+                    $"[10] 外部取消状态：{cancellationToken.IsCancellationRequested}"
+                );
+
+                Debug.WriteLine(
+                    $"[11] 内部超时状态：{timeoutCts.IsCancellationRequested}"
+                );
+
+                Debug.WriteLine(
+                    $"[12] 联合取消状态：{linkedToken.IsCancellationRequested}"
+                );
+
+                Debug.WriteLine(
+                    "[13] 准备将取消异常继续抛给TestConnectionAsync"
+                );
+
+
+                // 保留取消异常，交给上层处理
+                throw;
+            }
+            catch (OperationCanceledException ex)
+                when (timeoutCts.IsCancellationRequested)
+            {
+                      Debug.WriteLine(
+                       "[Modbus] 整体收发超时"
+                   );
+
                 throw new TimeoutException(
                     "Modbus TCP通信超时，5秒内未完成收发"
                 );
@@ -733,20 +916,105 @@ namespace GeneratorMonitorPro.ViewModels
         }
 
 
-
-        public void Dispose()
+        /// <summary>
+        /// 统一处理设备通信失败
+        /// </summary>
+        private void HandleCommunicationFailure(
+            GeneratorDevice device,
+            Exception ex,
+            string message,
+            bool disconnect = true
+        )
         {
-            // 防止重复释放
+            // 1. 防止窗口已经关闭
             if (_disposed)
             {
                 return;
             }
 
-            // 标记当前对象已经释放
+            // 2. 根据需要断开TCP连接
+            if (disconnect)
+            {
+                _tcpTransport.Disconnect();
+            }
+
+            // 3. 记录设备通信失败
+            device.MarkFailure(ex.Message);
+
+            // 4. 更新页面提示
+            Message = message;
+
+            // 5. 更新底部状态栏
+            SystemStatus = ex.Message;
+
+            // 6. 打印完整异常信息
+            Debug.WriteLine(
+                $"[通信异常] {device.Config.Name}"
+            );
+
+            Debug.WriteLine(
+                $"[异常类型] {ex.GetType().Name}"
+            );
+
+            Debug.WriteLine(
+                $"[异常详情] {ex}"
+            );
+        }
+
+
+
+
+        /// <summary>
+        /// 第20步：测试外部主动取消TCP连接
+        /// </summary>
+        /// <summary>
+        /// 主动取消当前正在执行的采集任务
+        /// </summary>
+        public void CancelCollection()
+        {
+            // 1. 获取当前采集任务的取消令牌源
+            CancellationTokenSource? cts = _collectionCts;
+
+            // 2. 当前没有采集任务，直接返回
+            if (cts == null)
+            {
+                return;
+            }
+
+            // 3. 防止重复取消
+            if (cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            Debug.WriteLine(
+                "[MainViewModel] 正在取消采集任务"
+            );
+
+            // 4. 发出取消请求
+            cts.Cancel();
+        }
+
+        public void Dispose()
+        {
+            // 1. 防止重复释放
+            if (_disposed)
+            {
+                return;
+            }
+
+            // 2. 标记当前ViewModel已经释放
             _disposed = true;
 
-            // 调用TcpTransport中的Dispose方法
+            // 3. 通知正在执行的采集任务取消
+            CancelCollection();
+
+            // 4. 释放TCP通信资源
             _tcpTransport.Dispose();
+
+            Debug.WriteLine(
+                "[MainViewModel] 通信资源已经释放"
+            );
         }
   
     }
