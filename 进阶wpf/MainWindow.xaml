@@ -102,7 +102,89 @@
 
                
                     <DataGrid.Resources>
+						<!-- 通信状态样式 -->
+						<Style x:Key="ConnectionStatusStyle"
+							   TargetType="TextBlock">
 
+							<Setter Property="FontWeight" Value="Bold"/>
+							<Setter Property="VerticalAlignment" Value="Center"/>
+							<Setter Property="Text" Value="未知"/>
+							<Setter Property="Foreground" Value="Gray"/>
+
+							<Style.Triggers>
+
+								<!-- 未连接 -->
+								<DataTrigger Binding="{Binding ConnectionStatus}"
+											 Value="Disconnected">
+									<Setter Property="Text" Value="未连接"/>
+									<Setter Property="Foreground" Value="#64748B"/>
+								</DataTrigger>
+
+								<!-- 连接中 -->
+								<DataTrigger Binding="{Binding ConnectionStatus}"
+											 Value="Connecting">
+									<Setter Property="Text" Value="连接中"/>
+									<Setter Property="Foreground" Value="#2563EB"/>
+								</DataTrigger>
+
+								<!-- 在线 -->
+								<DataTrigger Binding="{Binding ConnectionStatus}"
+											 Value="Online">
+									<Setter Property="Text" Value="在线"/>
+									<Setter Property="Foreground" Value="#16A34A"/>
+								</DataTrigger>
+
+								<!-- 通信异常 -->
+								<DataTrigger Binding="{Binding ConnectionStatus}"
+											 Value="Error">
+									<Setter Property="Text" Value="通信异常"/>
+									<Setter Property="Foreground" Value="#EA580C"/>
+								</DataTrigger>
+
+								<!-- 离线 -->
+								<DataTrigger Binding="{Binding ConnectionStatus}"
+											 Value="Offline">
+									<Setter Property="Text" Value="离线"/>
+									<Setter Property="Foreground" Value="#DC2626"/>
+								</DataTrigger>
+
+								<!-- 重连中 -->
+								<DataTrigger Binding="{Binding ConnectionStatus}"
+											 Value="Reconnecting">
+									<Setter Property="Text" Value="重连中"/>
+									<Setter Property="Foreground" Value="#9333EA"/>
+								</DataTrigger>
+
+							</Style.Triggers>
+						</Style>
+
+                        <!-- 数据有效性样式 -->
+                        <Style x:Key="DataValidStyle" TargetType="TextBlock">
+
+                            <Setter Property="FontWeight" Value="Bold"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+
+                            <Style.Triggers>
+
+                                <!-- 数据有效 -->
+                                <DataTrigger Binding="{Binding IsDataValid}"  Value="True">
+
+                                    <Setter Property="Text" Value="有效"/>
+                                    <Setter Property="Foreground" Value="#16A34A"/>
+
+                                </DataTrigger>
+
+                                <!-- 数据无效 -->
+                                <DataTrigger Binding="{Binding IsDataValid}"  Value="False">
+
+                                    <Setter Property="Text" Value="无效"/>
+                                    <Setter Property="Foreground" Value="#DC2626"/>
+
+                                </DataTrigger>
+
+                            </Style.Triggers>
+
+                        </Style>
                         <!-- 电压 -->
                         <Style x:Key="VoltageStyle"
                                TargetType="TextBlock">
@@ -191,20 +273,42 @@
                         </Style>
 
                         <!-- 运行状态 -->
+                        <!-- 运行状态 -->
                         <Style x:Key="RunStatusStyle"
-                               TargetType="TextBlock">
+       TargetType="TextBlock">
 
-                            <Setter Property="Text"
-                                    Value="{Binding Data.RunStatus}"/>
+                            <Setter Property="FontWeight" Value="Bold"/>
+                            <Setter Property="Text" Value="未知"/>
+                            <Setter Property="Foreground" Value="#64748B"/>
 
                             <Style.Triggers>
 
+                                <!-- 停止 -->
+                                <DataTrigger Binding="{Binding Data.RunStatus}"
+                     Value="Stopped">
+                                    <Setter Property="Text" Value="停止"/>
+                                    <Setter Property="Foreground" Value="#64748B"/>
+                                </DataTrigger>
+
+                                <!-- 运行 -->
+                                <DataTrigger Binding="{Binding Data.RunStatus}"
+                     Value="Running">
+                                    <Setter Property="Text" Value="运行"/>
+                                    <Setter Property="Foreground" Value="#16A34A"/>
+                                </DataTrigger>
+
+                                <!-- 故障 -->
+                                <DataTrigger Binding="{Binding Data.RunStatus}"
+                     Value="Fault">
+                                    <Setter Property="Text" Value="故障"/>
+                                    <Setter Property="Foreground" Value="#DC2626"/>
+                                </DataTrigger>
+
+                                <!-- 数据无效时，覆盖前面的运行状态 -->
                                 <DataTrigger Binding="{Binding IsDataValid}"
-                                             Value="False">
-
-                                    <Setter Property="Text"
-                                            Value="Unknown"/>
-
+                     Value="False">
+                                    <Setter Property="Text" Value="未知"/>
+                                    <Setter Property="Foreground" Value="#64748B"/>
                                 </DataTrigger>
 
                             </Style.Triggers>
@@ -222,9 +326,17 @@
                                             Width="110"/>
 
                         <!-- 通信状态 -->
-                        <DataGridTextColumn Header="通信状态"
-                                            Binding="{Binding ConnectionStatus}"
-                                            Width="125"/>
+                  
+                        <DataGridTemplateColumn Header="通信状态"
+                        Width="125">
+
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock Style="{StaticResource ConnectionStatusStyle}"/>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+
+                        </DataGridTemplateColumn>
 
                         <!-- 电压 -->
                         <DataGridTemplateColumn Header="电压(V)"
@@ -312,9 +424,20 @@
                         </DataGridTemplateColumn>
 
                         <!-- 数据有效性 -->
-                        <DataGridTextColumn Header="数据有效"
-                                            Binding="{Binding IsDataValid}"
-                                            Width="85"/>
+                        <DataGridTemplateColumn Header="数据有效"
+                        Width="85">
+
+                            <DataGridTemplateColumn.CellTemplate>
+
+                                <DataTemplate>
+
+                                    <TextBlock Style="{StaticResource DataValidStyle}"/>
+
+                                </DataTemplate>
+
+                            </DataGridTemplateColumn.CellTemplate>
+
+                        </DataGridTemplateColumn>
 
                         <!-- 连续失败次数 -->
                         <DataGridTextColumn Header="失败次数"

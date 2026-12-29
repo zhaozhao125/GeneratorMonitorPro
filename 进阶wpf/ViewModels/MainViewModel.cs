@@ -150,8 +150,6 @@ namespace GeneratorMonitorPro.ViewModels
         }
         public async Task TestBindingAsync()
         {
-
-
             // 查找1号发电机
             GeneratorDevice? device =
                 DeviceList.FirstOrDefault(
@@ -306,9 +304,9 @@ namespace GeneratorMonitorPro.ViewModels
 
             try
             {
-                // 6. 设置设备连接状态
-                device.ConnectionStatus =
-                    ConnectionStatus.Connecting;
+           
+                // 6. 标记设备正在连接
+                device.MarkConnecting();
 
                 Message =
                     $"正在连接{config.Name}...";
@@ -396,9 +394,8 @@ namespace GeneratorMonitorPro.ViewModels
                 // 清理本次通信连接
                 _tcpTransport.Disconnect();
 
-                // 暂时恢复采集前的状态
-                // 第22步统一完善设备通信状态
-                device.ConnectionStatus = previousStatus;
+                // 标记设备主动断开
+                device.MarkDisconnected();
 
                 Message =
                     $"{config.Name} 采集已取消";

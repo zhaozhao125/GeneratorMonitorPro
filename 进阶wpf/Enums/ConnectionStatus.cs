@@ -29,6 +29,8 @@ namespace GeneratorMonitorPro.Enums
         /// <summary>
         /// 等待重连或正在重连
         /// </summary>
-        Reconnecting = 4
+        Reconnecting = 4,
+         // 通信异常，尚未判定离线
+        Error = 5
     }
 }

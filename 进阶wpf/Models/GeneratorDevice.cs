@@ -133,19 +133,43 @@ namespace GeneratorMonitorPro.Models
             // 清除异常信息
             LastError = string.Empty;
         }
+        // 标记设备通信失败
+        // 标记通信失败
         public void MarkFailure(string errorMessage)
         {
             // 连续失败次数加1
             FailureCount++;
 
-            // 标记当前数据无效
+            // 标记数据无效
             IsDataValid = false;
 
-            // 记录错误信息
-            //LastErrorMessage = errorMessage;
+            // 保存错误信息
+            LastError = errorMessage;
 
+            // 标记通信异常
+            ConnectionStatus = ConnectionStatus.Error;
+        }
+        // 标记设备正在连接
+        public void MarkConnecting()
+        {
+            // 更新连接状态
+            ConnectionStatus = ConnectionStatus.Connecting;
+
+            // 当前数据暂时无效
+            IsDataValid = false;
+        }
+
+        // 标记设备主动断开
+        public void MarkDisconnected()
+        {
             // 更新连接状态
             ConnectionStatus = ConnectionStatus.Disconnected;
+
+            // 数据失效
+            IsDataValid = false;
+
+            // 清除下次重连时间
+            NextRetryTime = null;
         }
     }
 }
