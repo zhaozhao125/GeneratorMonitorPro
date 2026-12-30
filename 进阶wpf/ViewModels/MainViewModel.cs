@@ -276,9 +276,7 @@ namespace GeneratorMonitorPro.ViewModels
             // 4. 获取设备配置
             DeviceConfig config = device.Config;
 
-            // 保存采集之前的连接状态
-            ConnectionStatus previousStatus =
-                device.ConnectionStatus;
+
 
             // 【第20步新增】
             // 5. 创建本次采集任务的取消令牌源
@@ -290,23 +288,20 @@ namespace GeneratorMonitorPro.ViewModels
 
             // 获取取消令牌
             CancellationToken token = cts.Token;
+            // 【第25步新增】保存心跳检测任务
+            Task? heartbeatTask = null;
 
-            // 创建计时器，记录程序执行耗时
-            Stopwatch stopwatch = Stopwatch.StartNew();
+            // 标记采集是否因通信异常而结束
+            bool communicationFailed = false;
 
-            Debug.WriteLine(
-                "========== 第20步取消功能测试开始 =========="
-            );
-
-            Debug.WriteLine(
-                $"[01] 创建外部取消令牌，当前状态：{token.IsCancellationRequested}"
-            );
 
             try
             {
            
                 // 6. 标记设备正在连接
                 device.MarkConnecting();
+                // 【第25步新增】启动独立心跳检测任务
+                heartbeatTask = HeartbeatLoopAsync(device, token);
 
                 Message =
                     $"正在连接{config.Name}...";
@@ -338,49 +333,16 @@ namespace GeneratorMonitorPro.ViewModels
                 SystemStatus =
                     "准备采集发电机运行数据";
 
-                // 【第20步修改】
-                // 11. 执行Modbus通信，并继续向下传递取消令牌
-                GeneratorData data =
-                    await TestModbusCommunicationAsync(
-                        config,
-                        token
-                    );
+  
 
-                // 12. 检查是否已经取消
-                token.ThrowIfCancellationRequested();
-
-                // 13. 防止异步通信期间窗口关闭
-                if (_disposed)
-                {
-                    return;
-                }
-
-                // 14. 更新发电机数据
-                device.UpdateData(data);
-
-                Message =
-                    $"{config.Name} 数据采集成功";
-
-                // 15. 更新底部状态栏
-                SystemStatus =
-                    $"电压：{data.Voltage:F1} V，" +
-                    $"电流：{data.Current:F1} A，" +
-                    $"频率：{data.Frequency:F1} Hz，" +
-                    $"转速：{data.RPM} RPM";
-
-                Debug.WriteLine(
-                    $"[MainViewModel] " +
-                    $"{config.Name} 页面数据更新完成"
-                );
+                // 11. 执行一次发电机数据采集
+                await CollectLoopAsync(device, token);
             }
             // 【第20步新增】
             // 16. 外部主动取消
             catch (OperationCanceledException)
                 when (token.IsCancellationRequested)
             {
-                Debug.WriteLine(
-            "[14] TestConnectionAsync捕获主动取消异常"
-        );
 
                 Debug.WriteLine(
                     $"[15] 当前外部令牌状态：{token.IsCancellationRequested}"
@@ -402,13 +364,12 @@ namespace GeneratorMonitorPro.ViewModels
 
                 SystemStatus = "系统状态：已取消";
 
-                // 主动取消不调用MarkFailure
-            }
+             }
             // 【第20步新增】
             // 17. 通信超时
             catch (TimeoutException ex)
             {
-
+                communicationFailed = true;
                 HandleCommunicationFailure(
                  device,
                  ex,
@@ -418,6 +379,8 @@ namespace GeneratorMonitorPro.ViewModels
             // 18. Socket网络异常
             catch (SocketException ex)
             {
+
+                communicationFailed = true;
                 Debug.WriteLine(
                     $"[Socket错误码] {ex.SocketErrorCode}"
                 );
@@ -429,25 +392,11 @@ namespace GeneratorMonitorPro.ViewModels
                 );
             }
 
-            // 19. Modbus设备异常
-            catch (ModbusDeviceException ex)
-            {
-                Debug.WriteLine($"设备地址：{ex.SlaveId}");
-                Debug.WriteLine($"事务编号：{ex.TransactionId}");
-                Debug.WriteLine($"功能码：0x{ex.FunctionCode:X2}");
-                Debug.WriteLine($"异常码：0x{ex.ExceptionCode:X2}");
-
-                HandleCommunicationFailure(
-                    device,
-                    ex,
-                    $"{config.Name} 返回Modbus设备异常",
-                    disconnect: false
-                );
-            }
 
             // 20. Modbus报文校验异常
             catch (InvalidDataException ex)
             {
+                communicationFailed = true;
                 HandleCommunicationFailure(
                     device,
                     ex,
@@ -458,6 +407,7 @@ namespace GeneratorMonitorPro.ViewModels
             // 21. TCP数据流读写异常
             catch (IOException ex)
             {
+                communicationFailed = true;
                 if (ex.InnerException is SocketException socketEx)
                 {
                     Debug.WriteLine(
@@ -487,20 +437,258 @@ namespace GeneratorMonitorPro.ViewModels
             }
             finally
             {
-                // 【第20步新增】
-                // 清空当前采集任务的取消令牌源引用
-                if (ReferenceEquals(_collectionCts, cts))
+                try
                 {
-                    _collectionCts = null;
-                }
+                    // 通信异常导致采集退出时
+                    // 保留心跳检测，直到设备离线或用户取消
+                    if (communicationFailed &&
+                        !_disposed &&
+                        !token.IsCancellationRequested)
+                    {
+                        Debug.WriteLine(
+                            "[心跳检测] 采集异常结束，等待离线判断"
+                        );
 
-                // cts由using自动释放
-                Debug.WriteLine(
-                    "[MainViewModel] 本次采集任务结束"
-                );
+                        // 等待现有心跳任务将设备判定为离线
+                        while (device.ConnectionStatus != ConnectionStatus.Offline &&
+                               !token.IsCancellationRequested &&
+                               !_disposed &&
+                               heartbeatTask != null &&
+                               !heartbeatTask.IsCompleted)
+                        {
+                            await Task.Delay(200, token);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                    when (token.IsCancellationRequested)
+                {
+                    Debug.WriteLine(
+                        "[心跳检测] 用户取消等待"
+                    );
+                }
+                finally
+                {
+                    // 1. 通知心跳任务停止
+                    cts.Cancel();
+
+                    try
+                    {
+                        // 2. 等待心跳任务退出
+                        if (heartbeatTask != null)
+                        {
+                            await heartbeatTask;
+                        }
+                    }
+                    finally
+                    {
+                        // 3. 清空取消令牌源引用
+                        if (ReferenceEquals(_collectionCts, cts))
+                        {
+                            _collectionCts = null;
+                        }
+
+                        Debug.WriteLine(
+                            "[MainViewModel] 采集和心跳任务全部结束"
+                        );
+                    }
+                }
             }
         }
 
+        /// <summary>
+        /// 独立心跳检测任务
+        /// </summary>
+        private async Task HeartbeatLoopAsync(
+            GeneratorDevice device,
+            CancellationToken token
+        )
+        {
+            Debug.WriteLine(
+                $"[心跳检测] {device.Config.Name} 开始检测"
+            );
+
+            // 创建心跳定时器，每秒执行一次
+            using PeriodicTimer timer =
+                new PeriodicTimer(
+                    TimeSpan.FromSeconds(1)
+                );
+
+            try
+            {
+                while (await timer.WaitForNextTickAsync(token))
+                {
+                    // 1. 检查窗口是否关闭
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    // 2. 保存检查前的设备状态
+                    ConnectionStatus previousStatus =
+                        device.ConnectionStatus;
+
+                    // 3. 执行离线判断
+                    device.CheckOffline();
+
+                    // 4. 打印心跳检测信息
+                    Debug.WriteLine(
+                        $"[心跳检测] {device.Config.Name} " +
+                        $"当前状态：{device.ConnectionStatus} " +
+                        $"无响应次数：{device.NoResponseCount} " +
+                        $"最后响应时间：{device.LastResponseTime:HH:mm:ss}"
+                    );
+
+                    // 5. 判断是否刚刚进入离线状态
+                    if (previousStatus != ConnectionStatus.Offline &&
+                        device.ConnectionStatus == ConnectionStatus.Offline)
+                    {
+                        Debug.WriteLine(
+                            $"[设备离线] {device.Config.Name}"
+                        );
+
+                        Message =
+                            $"{device.Config.Name} 已离线";
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+                when (token.IsCancellationRequested)
+            {
+                Debug.WriteLine(
+                    $"[心跳检测] {device.Config.Name} 已取消"
+                );
+            }
+            finally
+            {
+                Debug.WriteLine(
+                    $"[心跳检测] {device.Config.Name} 检测结束"
+                );
+            }
+        }
+        private async Task CollectLoopAsync(
+            GeneratorDevice device,
+            CancellationToken token
+        )
+        {
+            Debug.WriteLine(
+                $"[周期采集] {device.Config.Name} 开始采集"
+            );
+
+            // 创建1秒周期定时器
+            using PeriodicTimer timer =
+                new PeriodicTimer(
+                    TimeSpan.FromSeconds(1)
+                );
+
+            do
+            {
+                // 1. 检查取消状态
+                token.ThrowIfCancellationRequested();
+
+                // 2. 检查窗口是否关闭
+                if (_disposed)
+                {
+                    return;
+                }
+
+                try
+                {
+                    // 3. 打印采集开始时间
+                    Debug.WriteLine(
+                        $"[采集开始时间] {DateTime.Now:HH:mm:ss.fff}"
+                    );
+
+                    // 4. 执行单次采集
+                    await CollectOnceAsync(device, token);
+                }
+                catch (ModbusDeviceException ex)
+                {
+                    // 外部取消时优先结束采集
+                    token.ThrowIfCancellationRequested();
+
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    // 5. 设备仍然具有响应能力
+                    device.MarkResponse();
+
+                    // 6. 打印设备异常信息
+                    Debug.WriteLine(
+                        $"[设备异常] 异常码：0x{ex.ExceptionCode:X2}"
+                    );
+
+                    // 7. 记录采集失败，但保留TCP连接
+                    HandleCommunicationFailure(
+                        device,
+                        ex,
+                        $"{device.Config.Name} 返回Modbus设备异常",
+                        disconnect: false
+                    );
+                }
+
+            }
+            // 8. 等待下一个采集周期
+            while (await timer.WaitForNextTickAsync(token));
+        }
+
+        /// <summary>
+        /// 执行一次发电机数据采集
+        /// </summary>
+        private async Task CollectOnceAsync(
+            GeneratorDevice device,
+            CancellationToken token
+        )
+        {
+            // 1. 检查是否取消采集
+            token.ThrowIfCancellationRequested();
+
+            // 2. 获取设备配置
+            DeviceConfig config = device.Config;
+
+            Debug.WriteLine(
+                $"[开始采集] {config.Name}"
+            );
+
+            // 3. 执行Modbus通信，获取发电机数据
+            GeneratorData data =
+                await TestModbusCommunicationAsync(
+                    config,
+                    token
+                );
+
+            // 4. 检查通信期间是否发生取消
+            token.ThrowIfCancellationRequested();
+
+            // 5. 防止窗口已经关闭
+            if (_disposed)
+            {
+                return;
+            }
+
+            // 6. 更新设备数据
+            device.UpdateData(data);
+
+            // 7. 更新页面提示信息
+            Message =
+                $"{config.Name} 数据采集成功";
+
+            // 8. 更新底部状态栏
+            SystemStatus =
+                $"电压：{data.Voltage:F1} V，" +
+                $"电流：{data.Current:F1} A，" +
+                $"频率：{data.Frequency:F1} Hz，" +
+                $"转速：{data.RPM} RPM";
+
+            // 9. 打印采集完成信息
+            Debug.WriteLine(
+                $"[采集完成] {config.Name} " +
+                $"电压：{data.Voltage:F1} V " +
+                $"采集时间：{data.CollectTime:HH:mm:ss.fff}"
+            );
+        }
         private async Task<GeneratorData> TestModbusCommunicationAsync(
             DeviceConfig config,
             CancellationToken cancellationToken)
@@ -518,13 +706,7 @@ namespace GeneratorMonitorPro.ViewModels
             ushort registerCount =
                 config.RegisterCount;
 
-            Debug.WriteLine(
-                "========== Modbus TCP通信开始 =========="
-            );
 
-            Debug.WriteLine(
-                $"设备名称：{config.Name}"
-            );
 
             // 2. 更新WPF页面提示
             Message =
@@ -596,40 +778,13 @@ namespace GeneratorMonitorPro.ViewModels
                     await _modbusClient.ReceiveResponseAsync(
                         linkedToken
                     );
-                Debug.WriteLine( "========== 开始校验响应报文 ==========" );
+
 
                 ModbusResponseValidator.ValidateReadHoldingRegisters(
                       request,
                       response
                   );
-                // 8. 能够执行到这里，表示校验全部通过
-                Debug.WriteLine(
-                    $"[Validator] 事务编号：{transactionId}，校验通过"
-                );
-
-                Debug.WriteLine(
-                    "[Validator] ProtocolId校验通过"
-                );
-
-                Debug.WriteLine(
-                    "[Validator] Length校验通过"
-                );
-
-                Debug.WriteLine(
-                    "[Validator] UnitId校验通过"
-                );
-
-                Debug.WriteLine(
-                    "[Validator] FunctionCode校验通过"
-                );
-
-                Debug.WriteLine(
-                    "[Validator] ByteCount校验通过"
-                );
-
-                Debug.WriteLine(
-                    "[Validator] 完整响应报文校验通过"
-                );
+ 
                 // 5. 分析请求报文
                 AnalyzeModbusFrame(
                     request,
@@ -641,53 +796,15 @@ namespace GeneratorMonitorPro.ViewModels
                         .ParseHoldingRegisters(
                             response
                         );
-                Debug.WriteLine(  "========== 寄存器解析结果 =========="  );
+                
                 // 10. 输出每个寄存器的原始值
-                for (int i = 0; i < registers.Length; i++)
-                {
-                    Debug.WriteLine(
-                        $"寄存器地址：{startAddress + i}，" +
-                        $"原始值：{registers[i]}"
-                    );
-                }
+  
                 // 11. 将寄存器原始值转换为发电机业务数据
                 GeneratorData data =
                     GeneratorDataParser.Parse(
                         registers
                     );
 
-                Debug.WriteLine(
-              "========== 发电机运行数据 =========="
-          );
-
-                // 12. 输出解析后的业务数据
-                Debug.WriteLine(
-                    $"电压：{data.Voltage:F1} V"
-                );
-
-                Debug.WriteLine(
-                    $"电流：{data.Current:F1} A"
-                );
-
-                Debug.WriteLine(
-                    $"频率：{data.Frequency:F1} Hz"
-                );
-
-                Debug.WriteLine(
-                    $"转速：{data.RPM} RPM"
-                );
-
-                Debug.WriteLine(
-                    $"运行状态：{data.RunStatus}"
-                );
-
-                Debug.WriteLine(
-                    $"采集时间：{data.CollectTime:yyyy-MM-dd HH:mm:ss}"
-                );
-
-                Debug.WriteLine(
-                    "========== 数据解析完成 =========="
-                );
 
                 return data;
             }
@@ -695,9 +812,7 @@ namespace GeneratorMonitorPro.ViewModels
             catch (OperationCanceledException)
                 when (cancellationToken.IsCancellationRequested)
             {
-                Debug.WriteLine(
-          "========== 外部主动取消 =========="
-      );
+
 
                 Debug.WriteLine(
                     "[09] 进入Modbus外部主动取消catch"
@@ -751,9 +866,7 @@ namespace GeneratorMonitorPro.ViewModels
             string frameType =
                 isRequest ? "请求报文" : "响应报文";
 
-            Debug.WriteLine(
-                $"========== {frameType}结构分析 =========="
-            );
+
             // 4. 提取MBAP Header
             // 获取下标0~6，共7个字节
             byte[] mbap = frame[..7];
@@ -780,31 +893,7 @@ namespace GeneratorMonitorPro.ViewModels
 
             // 设备标识，下标6
             byte unitId = mbap[6];
-            Debug.WriteLine("----- MBAP Header -----");
 
-            Debug.WriteLine(
-                $"MBAP数据：{BitConverter.ToString(mbap).Replace("-", " ")}"
-            );
-
-            Debug.WriteLine(
-                $"MBAP长度：{mbap.Length} 字节"
-            );
-
-            Debug.WriteLine(
-                $"TransactionId：{transactionId}"
-            );
-
-            Debug.WriteLine(
-                $"ProtocolId：{protocolId}"
-            );
-
-            Debug.WriteLine(
-                $"Length：{length}"
-            );
-
-            Debug.WriteLine(
-                $"UnitId：{unitId}"
-            );
             // 7. 检查长度字段与实际报文是否一致
             if (frame.Length != 6 + length)
             {
@@ -818,19 +907,6 @@ namespace GeneratorMonitorPro.ViewModels
             // ==========================
             byte functionCode = pdu[0];
 
-            Debug.WriteLine("----- PDU -----");
-
-            Debug.WriteLine(
-                $"PDU数据：{BitConverter.ToString(pdu).Replace("-", " ")}"
-            );
-
-            Debug.WriteLine(
-                $"PDU长度：{pdu.Length} 字节"
-            );
-
-            Debug.WriteLine(
-                $"功能码：0x{functionCode:X2}"
-            );
             if (isRequest && functionCode == 0x03)
             {
                 if (pdu.Length != 5)
@@ -850,13 +926,7 @@ namespace GeneratorMonitorPro.ViewModels
                         pdu.AsSpan(3, 2)
                     );
 
-                Debug.WriteLine(
-                    $"起始地址：{startAddress}"
-                );
 
-                Debug.WriteLine(
-                    $"寄存器数量：{quantity}"
-                );
             } else if (!isRequest && functionCode == 0x03) {
                 // 至少需要功能码和数据字节数字段
                 if (pdu.Length < 2)
@@ -879,18 +949,6 @@ namespace GeneratorMonitorPro.ViewModels
                 // 获取原始寄存器数据
                 byte[] registerData = pdu[2..];
 
-                Debug.WriteLine(
-                    $"数据字节数量：{byteCount}"
-                );
-
-                Debug.WriteLine(
-                    $"寄存器数量：{byteCount / 2}"
-                );
-
-                Debug.WriteLine(
-                    $"寄存器原始数据：" +
-                    $"{BitConverter.ToString(registerData).Replace("-", " ")}"
-                );
 
             } else if (!isRequest && functionCode == 0x83)  // 11. 分析功能码03的异常响应
             {
@@ -903,13 +961,8 @@ namespace GeneratorMonitorPro.ViewModels
 
                 byte exceptionCode = pdu[1];
 
-                Debug.WriteLine(
-                    $"设备返回异常，异常码：0x{exceptionCode:X2}"
-                );
             }
-             Debug.WriteLine( $"========== {frameType}分析完成 ==========");
 
-             Debug.WriteLine("");
         }
 
 
@@ -937,6 +990,22 @@ namespace GeneratorMonitorPro.ViewModels
 
             // 3. 记录设备通信失败
             device.MarkFailure(ex.Message);
+
+            // 4. 记录未收到有效响应的情况
+            if (ex is TimeoutException ||
+                ex is SocketException ||
+                ex is IOException)
+            {
+                device.MarkNoResponse();
+            }
+
+            // 5. 打印设备当前状态
+            Debug.WriteLine(
+                $"[心跳检测] {device.Config.Name} " +
+                $"采集失败次数：{device.FailureCount}，" +
+                $"连续无响应次数：{device.NoResponseCount}，" +
+                $"通信状态：{device.ConnectionStatus}"
+            );
 
             // 4. 更新页面提示
             Message = message;
